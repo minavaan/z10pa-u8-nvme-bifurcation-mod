@@ -1,0 +1,61 @@
+{
+  "name": "Z10PA-U8 ProjectDXE four-way-bifurcation persistence patch",
+  "board": "ASUS Z10PA-U8",
+  "bios_version_verified": "3801 (build string S20051301)",
+  "image_format": "raw SPI dump, 16777216 bytes, Intel Flash Descriptor at 0x0",
+  "module": {
+    "role": "ProjectDXE driver",
+    "ffs_guid": "b6c1c466-e78a-4202-801a-b7950e956e0b",
+    "lzma_section_guid": "ee4e5898-3914-4259-9d6e-dc7bd79403cf",
+    "reference_offset_in_verified_image": "0xA13BD8",
+    "reference_stream_interval": "[0xA13C68, 0xA14B8B)",
+    "compressed_size_bytes": 3875,
+    "decompressed_size_bytes": 14702,
+    "note": "Locate by GUID, never by fixed offset; offsets differ between BIOS versions"
+  },
+  "patch": {
+    "location": "decompressed PE payload (payload offset 4 = PE start)",
+    "pe_offset": "0x3247",
+    "original_bytes": "83 F8 04 74 0D",
+    "patched_bytes": "83 E0 FB 74 0D",
+    "changed_bytes": {
+      "0x3248": "F8 -> E0",
+      "0x3249": "04 -> FB"
+    },
+    "guard_pattern_hex": "0FB68424FD1A000083F804740DC644243001C68424FD1A000004EB1A",
+    "guard_pattern_must_occur": "exactly once in the decompressed payload",
+    "semantics": "cmp eax,4 (restore-to-04 branch condition) replaced by and eax,0FB so a user-set IntelSetup 0x54D=00 is preserved instead of overwritten"
+  },
+  "lzma_repack": {
+    "format": "LZMA_ALONE",
+    "filters": {
+      "id": "FILTER_LZMA1",
+      "dict_size": 16777216,
+      "lc": 3,
+      "lp": 0,
+      "pb": 2,
+      "mode": "MODE_NORMAL",
+      "mf": "MF_BT4",
+      "nice_len": 64,
+      "depth": 0
+    },
+    "size_field": "LZMA_ALONE header bytes 5..13 = decompressed length, little endian",
+    "requirement": "recompressed stream must have exactly the original length and identical 13-byte header (nice_len=64 preserves the length for this payload)"
+  },
+  "verified_reference": {
+    "input_sha256": "343633bdbdc8674d1d28eeb7b2fbe77623568f5c07645d2b86568e685b62c3ff",
+    "output_sha256": "c00d530020932357ce4aa8ad214bc0b4e19051e5fa79df3c398d653fb9d97c6e",
+    "differing_bytes": 3819,
+    "first_diff": "0xA13C8D",
+    "last_diff": "0xA14B8A",
+    "all_diffs_inside_stream": true,
+    "reproduced_by_tools_apply_patch": "2026-12-29, Python 3.14.7 / liblzma 5.8.5, byte-for-byte"
+  },
+  "flash_programmer": {
+    "tool": "flashrom",
+    "version_verified": "1.4.0",
+    "programmer": "linux_spi:dev=/dev/spidev0.0,spispeed=500",
+    "chip": "Winbond W25Q128FVAIQ (JEDEC EF 40 18)",
+    "host": "Raspberry Pi 3 Model B+"
+  }
+}

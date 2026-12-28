@@ -1,0 +1,8 @@
+# Never commit firmware images or binaries to this repo (by design: docs+tools only)
+*.bin
+*.rom
+*.cap
+*.img
+__pycache__/
+*.pyc
+.DS_Store

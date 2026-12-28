@@ -5,4 +5,5 @@
 *.img
 __pycache__/
 *.pyc
-.DS_Storepreview.html
+.DS_Store
+preview.html

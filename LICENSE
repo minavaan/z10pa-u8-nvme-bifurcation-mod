@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 the project contributors
+Copyright (c) 2026 the project author
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -25,7 +25,7 @@ SOFTWARE.
 Scope note: this license covers the original code and documentation in this
 repository (the patch tooling, specifications and writeups). It grants no rights
 whatsoever in any third-party firmware, including any ASUS BIOS. This repository
-intentionally distributes no firmware images; the patch specification describes a
-two-byte modification that repository users apply to dumps of chips they own.
+intentionally distributes no firmware images. The patch changes two bytes per
+selected slot in the decompressed module of the user's own chip dump.
 ASUS and ASUSTeK are trademarks of their respective owner. This project is not
 affiliated with, endorsed by, or supported by ASUSTeK Computer Inc.

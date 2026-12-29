@@ -1,265 +1,246 @@
 #!/usr/bin/env python3
-"""Apply the Z10PA-U8 ProjectDXE four-way-bifurcation persistence patch
-to a raw 16 MiB SPI BIOS dump.
+"""Patch a personal ASUS Z10PA-U8 3801 S20051301 raw SPI dump offline.
 
-The patch changes two bytes inside the LZMA-compressed payload of the
-ProjectDXE driver module (FFS GUID b6c1c466-e78a-4202-801a-b7950e956e0b):
-
-    PE offset 0x3247:  83 F8 04 74 0D   (cmp eax, 4 ; je ...)
-                   ->  83 E0 FB 74 0D   (and eax, 0FB ; je ...)
-
-so that a user-set IntelSetup 0x54D=00 (four x4 ports) is honoured and
-persisted instead of being overwritten back to 04 (x16) by the firmware.
-
-SAFETY DESIGN (all gates abort with a non-zero exit code on any mismatch):
-  * input file is only ever read; output is created exclusively ('xb')
-  * the ProjectDXE FFS must be found by GUID, exactly once
-  * the branch-guard machine-code pattern must occur exactly once
-  * SIZE-PRESERVATION GATE: the patched payload must recompress, with the
-    verified LZMA parameters, to exactly the original stream length and an
-    identical 13-byte LZMA_ALONE header, and must re-decode to the patched
-    payload. (nice_len=64 was chosen precisely so the length is preserved.)
-    If your liblzma produces a different length, the tool refuses.
-  * the final image must differ from the input ONLY inside the stream
-    interval; every other byte is preserved.
-
-Note: the recompressed stream does not have to equal the factory stream
-byte-for-byte — any valid recompression of the same payload is functionally
-equivalent (the firmware decompresses it). What must hold is identical
-length, identical header and correct decoding.
-
-Verified against: ASUS Z10PA-U8 BIOS 3801 (build S20051301) physical dump
-  input  SHA-256 343633bdbdc8674d1d28eeb7b2fbe77623568f5c07645d2b86568e685b62c3ff
-  output SHA-256 c00d530020932357ce4aa8ad214bc0b4e19051e5fa79df3c398d653fb9d97c6e
-Re-running this tool on that input reproduces that output byte-for-byte
-(tested with Python 3.14 / liblzma 5.8; the size-preservation gate makes
-other toolchains fail loudly rather than produce a wrong image).
-
-Other BIOS versions of this board are NOT covered: their modules and offsets
-differ. The gates above make wrong-version application fail loudly instead
-of silently producing a corrupt image.
-
-Requires: Python 3.8+ (stdlib only: lzma, hashlib, uuid, struct).
+Select PCIE4 (default), PCIE6 or BOTH. Only PCIE4 has been tested on hardware.
+The patch leaves IntelSetup untouched. See docs/PATCHING.md for usage.
 """
 import argparse
 import hashlib
 import lzma
+import os
+import struct
 import sys
 import uuid
 from pathlib import Path
+from typing import NamedTuple, Optional
 
+EXPECTED_SIZE = 16 * 1024 * 1024
+DXE_START, DXE_END = 0x920000, 0xD70000
 PROJECT_GUID = uuid.UUID("b6c1c466-e78a-4202-801a-b7950e956e0b")
 LZMA_GUID = uuid.UUID("ee4e5898-3914-4259-9d6e-dc7bd79403cf")
-EXPECTED_SIZE = 16 * 1024 * 1024
+BOARD_GUID = uuid.UUID("2fab50b8-ae15-4219-baa0-e8ca23e57a1e")
 
-# Branch guard around the writer logic inside the decompressed PE image.
-# Bytes: movzx eax,[rsp+0x1afd] ; cmp eax,4 ; je +0d ; mov [rsp+0x30],1 ;
-#        mov [rsp+0x1afd],4 ; jmp +1a
-GUARD_ORIGINAL = bytes.fromhex(
-    "0fb68424fd1a0000"  # movzx eax, byte [rsp+0x1afd]
-    "83f804"            # cmp eax, 4
-    "740d"              # je  +0x0d
-    "c644243001"        # mov byte [rsp+0x30], 1
-    "c68424fd1a000004"  # mov byte [rsp+0x1afd], 4
-    "eb1a"              # jmp +0x1a
-)
-# The two bytes to change are at GUARD_ORIGINAL[9:11] (f8 04 -> e0 fb),
-# i.e. PE offset 0x3248/0x3249 for the verified 3801/S20051301 image.
-PATCH_OFFSET_IN_GUARD = 9
+# Fingerprint individual FFS files. Personal data elsewhere may vary by board.
+BUILD_FILES = {
+    "IioInit": (uuid.UUID("63809859-f029-41c3-9f34-eeeb9ea787a5"),
+                "38d2bf67a1352f1f87992ad74e7a66f27a004a9975a33dc3bc85be72ffe2e4d2"),
+    "BIOS 3801": (uuid.UUID("177b2c74-9674-45f4-aaeb-43f5506ae0fe"),
+                  "90ae43cff841a54fc188be4dbe925fea84679afc8e7486ce0240825521171689"),
+    "S20051301": (uuid.UUID("8a58229d-0c78-42dc-bf23-a9b4ffa86f78"),
+                  "b3317aec1fafbad310afe663b13dab87c2b9885b4d2ae3506f57732fbbcbb5be"),
+}
+ORIGINAL_HASH = "adb5fe15fc8cdd2d5d9c0d06fb47339711bbfa6bbb79e02bb7bcc016e23bddb3"
 PATCH_NEW_BYTES = bytes.fromhex("e0fb")
-
-# LZMA parameters verified to reproduce the original stream byte-for-byte
-# (Python lzma / liblzma; see docs/THE_MOD.md).
-LZMA_FILTERS = [
-    dict(
-        id=lzma.FILTER_LZMA1,
-        dict_size=1 << 24,
-        lc=3,
-        lp=0,
-        pb=2,
-        mode=lzma.MODE_NORMAL,
-        mf=lzma.MF_BT4,
-        nice_len=64,
-        depth=0,
-    )
-]
+# PE offsets of the two-byte edits and the surrounding original instructions.
+GUARDS = {
+    "PCIE4": (0x3248, bytes.fromhex("0fb68424fd1a000083f804740dc644243001c68424fd1a000004eb1a")),
+    "PCIE6": (0x328D, bytes.fromhex("0fb68424f91a000083f804740dc644243001c68424f91a000004eb1a")),
+}
 
 
-def fail(msg):
-    print(f"ABORT: {msg}", file=sys.stderr)
-    sys.exit(1)
+class Variant(NamedTuple):
+    slots: tuple
+    nice_len: int
+    ffs_sha256: str
 
 
-def sha256(data: bytes) -> str:
+VARIANTS = {
+    "PCIE4": Variant(("PCIE4",), 64, "ea88b56301db9ce123bd5efec984e53f78016ab2b03233009983d51a687212ed"),
+    "PCIE6": Variant(("PCIE6",), 63, "f7f0d0c09f360ab6afa4b1e8618f355fd4c44db826a1ac60f2f37436a12311cd"),
+    "BOTH": Variant(("PCIE4", "PCIE6"), 51, "03a4d754b32cc85c321936398ec34dbad0b0836092c1d5e8c89a3cc45092cbce"),
+}
+SLOT_HELP = "Only PCIE4 has been tested on hardware. PCIE6 and BOTH are experimental."
+
+
+def report_slot(slot):
+    print(f"Patch target: {slot}", flush=True)
+    if slot != "PCIE4":
+        print(f"WARNING: {slot} is experimental. Only PCIE4 has been tested on hardware.",
+              file=sys.stderr)
+
+
+class ImageInfo(NamedTuple):
+    state: str
+    ffs: int
+    lo: int
+    hi: int
+    raw: bytes
+    slot: Optional[str]
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def num(x: bytes, p: int, n: int = 2) -> int:
-    return int.from_bytes(x[p : p + n], "little")
+def num(data, offset, length=2):
+    return int.from_bytes(data[offset:offset + length], "little")
 
 
-def compress_alone(payload: bytes) -> bytes:
-    packed = lzma.compress(payload, format=lzma.FORMAT_ALONE, filters=LZMA_FILTERS)
-    # LZMA_ALONE header: 1 byte version + 4 bytes properties + 8 bytes
-    # uncompressed size (little endian) at offset 5..13.
-    return packed[:5] + len(payload).to_bytes(8, "little") + packed[13:]
+def read_image(path):
+    require(path.is_file(), f"expected a regular file: {path}")
+    with path.open("rb") as fp:
+        data = fp.read(EXPECTED_SIZE + 1)
+    require(len(data) == EXPECTED_SIZE, f"{path}: expected a raw 16 MiB SPI dump")
+    return data
 
 
-def decompress_alone(stream: bytes) -> bytes:
-    dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)
-    raw = dec.decompress(stream)
-    if not dec.eof or dec.unused_data:
-        fail("LZMA stream did not decode cleanly (trailing/short data)")
+def check_descriptor(data):
+    require(len(data) == EXPECTED_SIZE, "expected exactly 16,777,216 bytes")
+    require(data[16:20] == bytes.fromhex("5aa5f00f"), "missing Intel Flash Descriptor")
+    table = data[22] * 16
+    require(table + 20 <= 4096, "invalid descriptor region table")
+    regions = {}
+    for i, name in enumerate(("descriptor", "BIOS", "ME/SPS", "GbE", "PDR")):
+        entry = num(data, table + 4 * i, 4)
+        start = (entry & 0x7fff) << 12
+        end = (((entry >> 16) & 0x7fff) + 1) << 12
+        if start < end:
+            regions[name] = (start, end)
+    require(regions == {"descriptor": (0, 4096), "ME/SPS": (4096, 0x800000),
+                        "BIOS": (0x800000, EXPECTED_SIZE)}, "unexpected SPI region layout")
+
+
+def dxe_files(data):
+    """Walk the verified DXE firmware volume using its aligned FFS records."""
+    v = data[DXE_START:DXE_END]
+    require(v[40:44] == b"_FVH" and num(v, 32, 8) == len(v)
+            and num(v, 48) == 72 and sum(struct.unpack_from("<36H", v)) % 65536 == 0,
+            "invalid DXE volume header or checksum")
+    ext = num(v, 52)
+    require(ext == 96 and num(v, ext + 16, 4) == 20, "unexpected DXE extended header")
+    i = (ext + 20 + 7) & ~7
+    while i < len(v):
+        h = v[i:i + 24]
+        if h == b"\xff" * 24:
+            require(v[i:].count(255) == len(v) - i, "unexpected data after DXE files")
+            break
+        size = num(h, 20, 3)
+        require(24 <= size <= len(v) - i and not h[19] & 1
+                and (sum(h) - h[17] - h[23]) % 256 == 0,
+                f"invalid FFS header at 0x{DXE_START + i:X}")
+        body = v[i + 24:i + size]
+        valid = (sum(body) + h[17]) % 256 == 0 if h[19] & 64 else h[17] == 0xaa
+        require(valid, f"invalid FFS checksum at 0x{DXE_START + i:X}")
+        yield uuid.UUID(bytes_le=h[:16]), DXE_START + i, size
+        i = (i + size + 7) & ~7
+
+
+def decompress_alone(stream):
+    dec = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=32 << 20)
+    raw = dec.decompress(stream, max_length=14703)
+    require(dec.eof and not dec.unused_data and len(raw) == 14702,
+            "invalid ProjectDXE LZMA stream")
     return raw
 
 
-def find_project_ffs(x: bytes):
-    """Locate the ProjectDXE FFS file. Returns (hdr_start, header, data).
+def inspect_image(data):
+    check_descriptor(data)
+    targets = {BOARD_GUID, PROJECT_GUID} | {g for g, _ in BUILD_FILES.values()}
+    files = {}
+    for guid, start, size in dxe_files(data):
+        if guid in targets:
+            require(guid not in files, f"duplicate DXE file {guid}")
+            files[guid] = (start, data[start:start + size])
+    require(b"Z10PA-U8\0" in files.get(BOARD_GUID, (0, b""))[1], "missing Z10PA-U8 marker")
+    for name, (guid, digest) in BUILD_FILES.items():
+        require(guid in files and sha256(files[guid][1]) == digest,
+                f"{name} module does not match the tested physical BIOS build")
+    require(PROJECT_GUID in files and data.count(PROJECT_GUID.bytes_le) == 1,
+            "expected one ProjectDXE GUID in the image")
+    p, ffs = files[PROJECT_GUID]
+    digest = sha256(ffs)
+    slot = next((name for name, v in VARIANTS.items() if v.ffs_sha256 == digest), None)
+    require(digest == ORIGINAL_HASH or slot is not None,
+            "unknown ProjectDXE module or compression, refusing this image")
 
-    This firmware family uses a 24-byte file header with the GUID first:
-      [0:16] GUID (little endian) | [16] cksum | [17] 0xAA | [18] type/state
-      | [19] flags | [20:23] total size (3 bytes LE) | [23] cksum2
-    Data starts at offset 24.
-    """
-    pat = PROJECT_GUID.bytes_le
-    positions = []
-    i = x.find(pat)
-    while i != -1:
-        positions.append(i)
-        i = x.find(pat, i + 1)
-    if len(positions) != 1:
-        fail(
-            f"expected exactly 1 occurrence of ProjectDXE GUID "
-            f"{PROJECT_GUID} in the image, found {len(positions)} — "
-            "this does not look like a supported Z10PA-U8 dump"
-        )
-    p = positions[0]
-    h = x[p : p + 24]
-    if len(h) < 24 or h[17] != 0xAA:
-        fail("ProjectDXE FFS header sanity check failed (byte 17 != 0xAA)")
-    size = num(h, 20, 3)
-    if not (24 <= size <= len(x) - p):
-        fail(f"ProjectDXE FFS size field implausible: {size}")
-    d = x[p + 24 : p + size]
-    if len(d) != size - 24:
-        fail("ProjectDXE FFS extends past end of image")
-    return p, h, d
+    # A DXE dependency expression precedes one GUID-defined section.
+    require(ffs[17:20] == bytes.fromhex("aa0700") and ffs[24:28] == bytes.fromhex("5e000013"),
+            "unexpected ProjectDXE file type, checksum mode or DEPEX")
+    section = 24 + ((num(ffs, 24, 3) + 3) & ~3)
+    end = section + num(ffs, section, 3)
+    require(ffs[section + 3] == 2 and ffs[section + 4:section + 20] == LZMA_GUID.bytes_le
+            and num(ffs, section + 20) == 24 and end == len(ffs),
+            "unexpected LZMA section framing")
+    lo, hi = p + section + 24, p + end
+    require(hi - lo == 3875, "unexpected LZMA stream length")
+    raw = decompress_alone(data[lo:hi])
+    require(raw[:4] == bytes.fromhex("44390010"), "unexpected ProjectDXE PE header")
+    for name, (offset, guard) in GUARDS.items():
+        if slot and name in VARIANTS[slot].slots:
+            guard = guard[:9] + PATCH_NEW_BYTES + guard[11:]
+        # The PE begins four bytes into the decoded payload. Each edit starts
+        # nine bytes into its guard. Check the unselected branch as well.
+        require(raw.count(guard) == 1 and raw.index(guard) == 4 + offset - 9,
+                f"unexpected {name} ProjectDXE branch guard")
+    return ImageInfo("patched" if slot else "original", p, lo, hi, raw, slot)
 
 
-def find_lzma_stream(d: bytes):
-    """Locate the LZMA-guided section inside FFS data.
+def compress_alone(payload, nice_len):
+    filters = [dict(id=lzma.FILTER_LZMA1, dict_size=1 << 24, lc=3, lp=0, pb=2,
+                    mode=lzma.MODE_NORMAL, mf=lzma.MF_BT4, nice_len=nice_len, depth=0)]
+    packed = lzma.compress(payload, format=lzma.FORMAT_ALONE, filters=filters)
+    # Replace the encoder's unknown size with the firmware's explicit length.
+    return packed[:5] + len(payload).to_bytes(8, "little") + packed[13:]
 
-    Section layout (as found in verified images):
-      [0:3] section size (3 bytes LE) | [3] type == 0x02 |
-      [4:20] section GUID (little endian) == LZMA GUID |
-      [20:22] data offset from section start (== 24 in verified images)
-    The compressed stream runs from the data offset to the end of the FFS.
-    """
-    pat = LZMA_GUID.bytes_le
-    candidates = []
-    i = d.find(pat)
-    while i != -1:
-        candidates.append(i)
-        i = d.find(pat, i + 1)
-    if not candidates:
-        fail("no LZMA-guided section found inside the ProjectDXE FFS")
-    for r in candidates:
-        s = r - 4  # section start
-        if s < 0:
-            continue
-        if d[s + 3] != 2:
-            continue
-        data_off = num(d, s + 20)
-        if data_off < 24 or data_off >= len(d):
-            continue
-        lo, hi = s + data_off, len(d)
-        if hi > lo:
-            return s, lo, hi
-    fail("LZMA-guided section found but with unusable framing")
+
+def patch_image(data, slot="PCIE4"):
+    require(slot in VARIANTS, f"unknown patch target: {slot}")
+    variant = VARIANTS[slot]
+    report_slot(slot)
+    info = inspect_image(data)
+    require(info.state == "original", "image already patched")
+    new_raw, lo, hi = info.raw, info.lo, info.hi
+    for name in variant.slots:
+        offset, _ = GUARDS[name]
+        ci = 4 + offset
+        require(new_raw[ci:ci + 2] == b"\xf8\x04", f"unexpected {name} instruction")
+        print(f"{name} PE offsets 0x{offset:X}..0x{offset + 1:X}: F8 04 -> E0 FB")
+        new_raw = new_raw[:ci] + PATCH_NEW_BYTES + new_raw[ci + 2:]
+    packed = compress_alone(new_raw, variant.nice_len)
+    require(len(packed) == hi - lo and packed[:13] == data[lo:lo + 13],
+            "recompressed size or header differs, check Python/liblzma")
+    require(decompress_alone(packed) == new_raw, "recompressed payload failed verification")
+    result = data[:lo] + packed + data[hi:]
+    require(sha256(result[info.ffs:hi]) == variant.ffs_sha256,
+            f"recompressed ProjectDXE differs from {slot} reference, check Python/liblzma")
+    require(len(result) == len(data) and result[:lo] == data[:lo] and result[hi:] == data[hi:],
+            "unexpected change outside the LZMA stream")
+    print(f"ProjectDXE at 0x{info.ffs:X}, LZMA stream [0x{lo:X}, 0x{hi:X})")
+    print("changed bytes in stream:", sum(a != b for a, b in zip(data[lo:hi], packed)))
+    return result
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
-    ap.add_argument("input", type=Path, help="raw 16 MiB SPI BIOS dump (read-only)")
-    ap.add_argument("output", type=Path, help="NEW file for the patched image (must not exist)")
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("input", type=Path, help="your own verified 16 MiB chip dump")
+    ap.add_argument("output", type=Path, nargs="?", help="new output file")
+    ap.add_argument("--slot", type=str.upper, choices=VARIANTS, default="PCIE4",
+                    help="Target slot (default PCIE4). " + SLOT_HELP)
+    ap.add_argument("--dry-run", action="store_true", help="test the full patch in memory")
     args = ap.parse_args()
-
-    if args.output.exists():
-        fail(f"refusing to overwrite existing file: {args.output}")
-
-    x = args.input.read_bytes()
-    in_sha = sha256(x)
-    print(f"input:  {args.input}")
-    print(f"  size      {len(x)}")
-    print(f"  sha256    {in_sha}")
-    if len(x) != EXPECTED_SIZE:
-        fail(f"expected a {EXPECTED_SIZE}-byte image, got {len(x)}")
-    if x[0x10:0x14] != bytes.fromhex("5aa5f00f"):
-        fail("Intel Flash Descriptor signature 5A A5 F0 0F not found at 0x10 — not a raw SPI image")
-
-    p, h, d = find_project_ffs(x)
-    print(f"ProjectDXE FFS at 0x{p:X} (GUID {PROJECT_GUID}), size field {num(h, 20, 3)}")
-
-    s, lo_ffs, hi_ffs = find_lzma_stream(d)
-    lo, hi = p + 24 + lo_ffs, p + 24 + hi_ffs  # absolute image offsets
-    stream = x[lo:hi]
-    print(f"LZMA stream at [0x{lo:X}, 0x{hi:X}) — {len(stream)} bytes")
-
-    raw = decompress_alone(stream)
-    print(f"decoded payload: {len(raw)} bytes")
-
-    n = raw.count(GUARD_ORIGINAL)
-    if n != 1:
-        fail(
-            f"branch-guard pattern found {n} times (need exactly 1) — "
-            "wrong BIOS version or corrupted input; refusing to patch"
-        )
-    gidx = raw.index(GUARD_ORIGINAL)
-    ci = gidx + PATCH_OFFSET_IN_GUARD
-    if raw[ci : ci + 2] != bytes.fromhex("f804"):
-        fail("internal error: bytes at patch position are not 'f8 04'")
-    pe_off = ci - 4  # PE image starts at decoded offset 4 in verified images
-    print(f"guard at decoded offset 0x{gidx:X} (PE offset ~0x{pe_off:X}); "
-          f"patching bytes 0x{ci:X}..0x{ci + 1:X}: f8 04 -> e0 fb")
-
-    new_raw = raw[:ci] + PATCH_NEW_BYTES + raw[ci + 2 :]
-
-    # SIZE-PRESERVATION GATE (the verified packaging requirement): the
-    # patched payload must recompress to exactly the original stream length
-    # and header, and must re-decode correctly.
-    packed = compress_alone(new_raw)
-    if len(packed) != len(stream):
-        fail(
-            f"SIZE-PRESERVATION GATE FAILED: patched stream length changed "
-            f"({len(stream)} -> {len(packed)}). Your liblzma/Python combination "
-            "differs from the verified toolchain (Python 3.14 / liblzma 5.8 "
-            "reproduced the reference image byte-for-byte). Nothing was written."
-        )
-    if packed[:13] != stream[:13]:
-        fail("SIZE-PRESERVATION GATE FAILED: LZMA header differs. Nothing was written.")
-    if decompress_alone(packed) != new_raw:
-        fail("patched stream failed re-decode verification. Nothing was written.")
-    print("size-preservation gate: PASSED "
-          "(same length, same header, re-decode verified)")
-
-    y = x[:lo] + packed + x[hi:]
-    if len(y) != len(x):
-        fail("internal error: output size changed. Nothing was written.")
-    diffs = [i for i in range(len(x)) if x[i] != y[i]]
-    if not diffs or not all(lo <= i < hi for i in diffs):
-        fail("differences fall outside the LZMA stream interval. Nothing was written.")
-
-    out_sha = sha256(y)
-    print(f"output: {args.output}")
-    print(f"  size      {len(y)}")
-    print(f"  sha256    {out_sha}")
-    print(f"  differing bytes vs input: {len(diffs)} "
-          f"(all inside [0x{lo:X}, 0x{hi:X}))")
-
-    with args.output.open("xb") as fp:
-        fp.write(y)
-    print("OK — patched image written. Verify with tools/verify_image.py --expect patched")
+    if args.dry_run == (args.output is not None):
+        ap.error("supply either a new output filename or --dry-run")
+    data = read_image(args.input)
+    print("input SHA-256: ", sha256(data))
+    result = patch_image(data, args.slot)
+    print("output SHA-256:", sha256(result))
+    if args.dry_run:
+        print("OK: dry run, no image written")
+        return
+    # Exclusive creation protects the input even through aliases and symlinks.
+    with open(args.output, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)) as fp:
+        fp.write(result)
+    require(read_image(args.output) == result, "output read-back failed, discard the file")
+    print(f"OK: created and verified {args.output}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError, lzma.LZMAError) as exc:
+        sys.exit(f"ABORT: {exc}")

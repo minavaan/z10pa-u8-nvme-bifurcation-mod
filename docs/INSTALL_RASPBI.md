@@ -1,160 +1,101 @@
-[← README](../README.md)
+[Home](../README.md) / Raspberry Pi
 
-# Installing the patched BIOS with a Raspberry Pi
+# Read the original and program a spare
 
-This is **Stage 1**: dump your board's chip, patch your own dump, flash it, and
-verify by read-back. Stage 2 (setting `0x54D=00` once the board boots) is in
-[`SHELL_SETUP.md`](SHELL_SETUP.md).
+Follow the [wiring checks](HARDWARE.md) first. Use Bash on the Pi. Keep the system powered throughout each operation. Run each block separately and **stop on any error**.
 
-Hardware, wiring and safety rules: [`HARDWARE.md`](HARDWARE.md). Read them first.
+At 500 kHz, I timed each full read at about 7 minutes. Programming the spare took about 26 minutes including verification.
 
-Why an external programmer: ASUS EZ Flash and USB FlashBack verify the image
-signature and reject modified firmware. An SPI programmer bypasses nothing — it
-simply writes the chip directly, which is the standard method for BIOS recovery
-and modding.
+Use a fresh `~/z10pa-work` directory outside the repository. If it already exists, preserve it and choose a different directory throughout. Extract the repository and name its top-level folder `~/z10pa` so that `~/z10pa/tools/verify_image.py` exists.
 
-Estimated total time: ~1.5–2 hours, dominated by the slow-but-conservative
-500 kHz SPI clock (a full erase+write+verify cycle is ~20–30 minutes).
+## 1. Read the original
 
----
+With the original chip on the breadboard, power up the Pi and probe the chip.
 
-## 1. Prepare the Raspberry Pi
-
-On the Pi (Raspberry Pi OS; Debian 13 used in the verified setup):
-
-```sh
-sudo apt update
-sudo apt install -y flashrom
-sudo raspi-config nonint do_spi 0          # enable SPI0
-sudo raspi-config nonint get_spi           # expect: 0
-grep dtparam=spi /boot/firmware/config.txt # expect: dtparam=spi=on
-ls -l /dev/spidev0.0                       # expect the device node
-```
-
-Check power stability before programming — firmware writes are not the place for
-an undervolted Pi:
-
-```sh
-vcgencmd get_throttled    # want: throttled=0x0
-vcgencmd measure_temp
-```
-
-Note: on Debian/Raspberry Pi OS the binary lives at `/usr/sbin/flashrom`, which is
-not always on a non-login SSH PATH — use the full path or `sudo`.
-
-## 2. Dump YOUR chip (three independent reads)
-
-Power the Pi **off**, unplug it, wire the chip per [`HARDWARE.md`](HARDWARE.md),
-then power on. Identify the chip first (read-only probe):
-
-```sh
+```bash
 sudo /usr/sbin/flashrom -p linux_spi:dev=/dev/spidev0.0,spispeed=500
-# expect: Found Winbond flash chip "W25Q128.V" (16384 kB, SPI) on linux_spi.
 ```
 
-Then three **separate** full reads (separate processes, never copy one file):
+Expect one Winbond `W25Q128.V` device, 16384 kB. A probe identifies the chip family. It cannot tell the original from the spare. If detection fails or is ambiguous, power down, unplug and check the wiring. Never force detection.
 
-```sh
-mkdir -p ~/bios-backup/$(date +%Y%m%d-%H%M%S) && cd ~/bios-backup/$(date +%Y%m%d-%H%M%S)
-for i in 1 2 3; do
-  sudo /usr/sbin/flashrom -p linux_spi:dev=/dev/spidev0.0,spispeed=500 -r read$i.bin
-done
+Take three separate reads. The block stops if the work directory already exists or any read or comparison fails.
+
+```bash
+(
+  set -eu
+  umask 077
+  mkdir "$HOME/z10pa-work"
+  cd "$HOME/z10pa-work"
+  for i in 1 2 3; do
+    sudo /usr/sbin/flashrom -p linux_spi:dev=/dev/spidev0.0,spispeed=500 -r "read$i.bin"
+  done
+  sudo chown "$(id -u):$(id -g)" read1.bin read2.bin read3.bin
+  cmp read1.bin read2.bin
+  cmp read1.bin read3.bin
+  sha256sum read1.bin read2.bin read3.bin
+)
 ```
 
-Each read takes ~7 minutes. Validate:
+All three hashes must match. Save copies on another trusted device and verify the hashes there. Shut down and unplug the Pi. Remove the original chip from the breadboard and store it safely.
 
-```sh
-stat -c %s read1.bin read2.bin read3.bin     # each must be 16777216
-sha256sum read1.bin read2.bin read3.bin      # all three identical
-cmp read1.bin read2.bin && cmp read1.bin read3.bin
-# from a checkout of this repository (or give the full path):
-python3 tools/verify_image.py ~/bios-backup/<your-timestamp>/read1.bin --expect original
+**[Build and verify your image](PATCHING.md)** before continuing.
+
+## 2. Program the spare
+
+With the Pi unplugged, insert the compatible spare into the same breadboard holes in the same orientation. Power up and repeat the probe from step 1. If the spare contains firmware you need, back it up separately first.
+
+On the Pi, run **one** Bash assignment matching the target recorded at build time. Use `slot=PCIE4`, `slot=PCIE6` or `slot=BOTH`. Keep this shell open through step 3. Repeat the assignment if you reconnect. **Only PCIE4 has been tested on hardware.** PCIE6 and BOTH print an [experimental warning](THE_MOD.md#offline-test-results).
+
+Recheck the files on the Pi. Stop if the target or SHA-256 differs from your record.
+
+```bash
+(
+  set -eu
+  cd "$HOME/z10pa-work"
+  cmp read1.bin read3.bin
+  python3 "$HOME/z10pa/tools/verify_image.py" read1.bin --expect original --identical read2.bin
+  python3 "$HOME/z10pa/tools/verify_image.py" patched.bin --slot "${slot:?Choose a target first}" --compare read1.bin
+)
 ```
-
-`verify_image.py` checks the size, the Intel Flash Descriptor signature at 0x10,
-the ProjectDXE module, and that the image is **unpatched**. A dump that is all
-`0xFF`/`0x00`, wrong size, or missing the signature means bad wiring or a wrong
-chip — stop and fix that first.
-
-**Keep these three reads.** They are your recovery material, together with the
-physical original chip. Copy them off the Pi as well.
-
-## 3. Patch your dump
-
-From a copy of this repository (Python 3.8+, stdlib only — nothing to install):
-
-```sh
-python3 tools/apply_patch.py read1.bin my-z10pa-u8-patched.bin
-python3 tools/verify_image.py my-z10pa-u8-patched.bin --expect patched
-python3 tools/verify_image.py my-z10pa-u8-patched.bin --compare read1.bin
-```
-
-What the tools guarantee (all gates abort loudly on any mismatch):
-
-- the ProjectDXE module is found **by GUID**, and the branch-guard pattern exactly once;
-- the patched LZMA stream recompresses to **exactly the original length** with an
-  identical header and re-decodes correctly (verified toolchain: Python 3.14 /
-  liblzma 5.8; other toolchains fail the gate rather than guess);
-- the output differs from your input **only inside the module's LZMA stream** —
-  descriptor, ME region, NVRAM and everything else are untouched;
-- an existing output file is never overwritten.
-
-If `apply_patch.py` aborts with "guard pattern found 0 times" or a size gate
-failure, **your BIOS version is not the verified one** — do not force anything.
-
-## 4. Flash the patched image
 
 > [!WARNING]
-> Double-check the filename. This erases and rewrites the chip.
+> **The next block rechecks the target, then erases and writes the chip in the programmer.** Have the person at the hardware confirm the original is stored separately and the spare is fitted. Confirm the target and image hash before running it. Keep power connected until flashrom finishes.
 
-```sh
-sudo /usr/sbin/flashrom -p linux_spi:dev=/dev/spidev0.0,spispeed=500 \
-     -w my-z10pa-u8-patched.bin -V 2>&1 | tee write.log
+```bash
+(
+  set -eu
+  cd "$HOME/z10pa-work"
+  python3 "$HOME/z10pa/tools/verify_image.py" patched.bin --slot "${slot:?Choose a target first}" --compare read1.bin
+  sudo /usr/sbin/flashrom -p linux_spi:dev=/dev/spidev0.0,spispeed=500 -w patched.bin -V
+)
 ```
 
-flashrom erases, programs page by page and **verifies what it wrote**; expect
-`Verification of flash OK` and exit code 0. Duration ~20–30 minutes at 500 kHz.
-Keep `write.log`.
+Require exit status 0 and successful [flashrom verification](https://manpages.debian.org/trixie/flashrom/flashrom.8.en.html). With flashrom 1.4.0, I saw `VERIFIED.` on the last line. If either check fails, go to [Recovery](#recovery).
 
-If anything fails or the verification step reports a mismatch: **do not boot the
-board with this chip.** Power off, unplug, and go to Recovery (§7).
+## 3. Read back before first boot
 
-## 5. Read the chip back — twice
+Read the entire spare in a separate process. Compare it byte for byte with the image you just wrote.
 
-```sh
-for i in 1 2; do
-  sudo /usr/sbin/flashrom -p linux_spi:dev=/dev/spidev0.0,spispeed=500 -r verify$i.bin
-done
-sha256sum verify1.bin verify2.bin my-z10pa-u8-patched.bin
+```bash
+(
+  set -eu
+  cd "$HOME/z10pa-work"
+  umask 077
+  : "${slot:?Choose a target first}"
+  if [ -e readback.bin ] || [ -L readback.bin ]; then
+    echo "Stop. Choose a fresh read-back filename." >&2
+    exit 1
+  fi
+  sudo /usr/sbin/flashrom -p linux_spi:dev=/dev/spidev0.0,spispeed=500 -r readback.bin
+  sudo chown "$(id -u):$(id -g)" readback.bin
+  python3 "$HOME/z10pa/tools/verify_image.py" readback.bin --slot "$slot" --identical patched.bin
+)
 ```
 
-All three hashes must be **identical** (the SHA-256 `apply_patch.py` printed).
-Only then power off the Pi.
+Require `images identical`, `OK` and the recorded target and SHA-256. Label the spare with that target. Compare before booting because the firmware can update NVRAM during startup.
 
-## 6. Reinstall the chip and configure Stage 2
+Shut down and unplug the Pi. Remove the spare from the breadboard. With the motherboard unplugged, install the spare in the motherboard's BIOS socket in the original orientation. Leave each [target slot and its paired slot](../README.md) empty, boot the board and [configure the split from USB](SHELL_SETUP.md).
 
-1. Power the Pi off and unplug it **before** removing the chip.
-2. Return the chip to the Z10PA-U8 socket, orientation as noted before removal
-   (notch/dot position). Double-check.
-3. Boot the board. It should POST with the patched 3801 (the version string is
-   unchanged — only two bytes of one module differ).
-4. Continue with [`SHELL_SETUP.md`](SHELL_SETUP.md): set `IntelSetup:0x54D=00`,
-   verify warm/cold-boot persistence, then install the Hyper M.2 card.
+## Recovery
 
-## 7. Recovery
-
-- **Failed write / bad read-back:** power off, unplug, put the **original chip**
-  (or re-flash your untouched `read1.bin` onto the spare) back in the board. The
-  board returns to its known-good stock state.
-- **Board won't POST after Stage 2:** restore `0x54D=04` from the USB Shell (see
-  the "Restore" section of `SHELL_SETUP.md`), or reinstall the original chip.
-- The patched image never touches the descriptor, ME region or NVRAM, so a
-  failed Stage 2 cannot corrupt boards-level data — the risk is concentrated in
-  the flash operation itself, which is why §4–5 verify before you reinstall.
-
-## Command reference (verified session, 2026-12-28)
-
-The exact commands used in the verified project session are recorded in
-[`reports/Z10PA_SPI_READ_REPORT.md`](../reports/Z10PA_SPI_READ_REPORT.md) §6 and
-[`reports/Z10PA_PROGRAMMING_READINESS.md`](../reports/Z10PA_PROGRAMMING_READINESS.md).
-They match the steps above, with `spispeed=500` throughout and no force options.
+If a write or comparison fails, leave the spare out of the motherboard. If the board fails to start, disconnect power and reinstall the untouched original chip. Check the boot target and storage dependencies before starting with the original x16 configuration.

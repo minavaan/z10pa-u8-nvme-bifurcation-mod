@@ -1,10 +1,10 @@
 [Home](../README.md) / Hardware
 
-# Prepare the SPI programmer
+# Prepare the SPI programmer - Raspberry Pi in this case.
 
-I plugged the BIOS chip directly into a solderless breadboard, straddling the center gap. I connected the breadboard to a Raspberry Pi 3 Model B+ with short jumper wires. After reading the original chip, I swapped in the spare and programmed it with flashrom 1.4.0.
+You can use any BIOS programming tool you want. I used a Raspberry Pi 3 Model B+ with flashrom 1.4.0. I plugged the BIOS chip directly into a solderless breadboard, straddling the center gap, and connected it to the Pi with short jumper wires. After reading the original chip, I swapped in the spare and programmed it the same way.
 
-Both chips were Winbond **W25Q128FVAIQ** (16 MiB, DIP-8), marked **25Q128FVIQ**.
+Both chips were Winbond **W25Q128FVAIQ** (16 MiB, DIP-8), marked **25Q128FVIQ**. I took the spare chip from a broken Asus X99 motherboard.
 
 Check the package markings and orientation on both chips. Label the original and the spare before removing either one.
 
